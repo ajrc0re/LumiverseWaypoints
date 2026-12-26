@@ -1,0 +1,91 @@
+name: Release
+
+# Publishes a GitHub release when main carries a spindle.json version that has
+# not been released yet. Every other push to main stops after the first check.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check for an existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version spindle.json)
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=spindle.json::Version '$version' is not in X.Y.Z form."
+            exit 1
+          fi
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if result=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1); then
+            echo "$tag is already released, so there is nothing to do."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          elif [[ $result == *"HTTP 404"* ]]; then
+            echo "$tag has not been released yet."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$result"
+            echo "::error::Could not check whether $tag is already released."
+            exit 1
+          fi
+
+      # package.json is the only other file that holds the version.
+      - name: Check that every version matches
+        if: steps.check.outputs.needed == 'true'
+        run: |
+          version=$(jq -r .version spindle.json)
+          failed=0
+          expect() {
+            if [[ $2 != "$version" ]]; then
+              echo "::error file=$1::Version is '$2', but spindle.json says '$version'."
+              failed=1
+            fi
+          }
+          expect package.json "$(jq -r .version package.json)"
+          exit "$failed"
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.check.outputs.needed == 'true'
+
+      - name: Typecheck and test
+        if: steps.check.outputs.needed == 'true'
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test
+
+      # Uses .github/release-notes/<tag>.md when it exists, and otherwise lets
+      # GitHub generate the notes.
+      - name: Publish the release
+        if: steps.check.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          notes=(--generate-notes)
+          if [[ -f ".github/release-notes/$TAG.md" ]]; then
+            notes=(--notes-file ".github/release-notes/$TAG.md")
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Waypoints $TAG" \
+            "${notes[@]}"
